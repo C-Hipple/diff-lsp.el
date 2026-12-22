@@ -38,6 +38,12 @@ You can also adjust which major modes are active using.  Default value is code-r
 (setq diff-lsp-major-modes '(code-review-mode magit-status-mode))
 ```
 
+A review whose buffer has a `Worktree:` header gets a diff-lsp server of its own, rooted at that worktree, so each PR is answered from its own checkout; reviews without one share a server at the project's root. A server stops when its last review buffer is killed. To keep them running:
+
+```elisp
+(setq diff-lsp-keep-workspace-alive t)
+```
+
 Definitions and references jump to the source files (in the PR's worktree when the review has one). diff-lsp can also return locations inside the diff itself (its `diffLocations` option), but it names them by the tempfile and its 1-based line, so Emacs would open the raw tempfile rather than move within the review. That is why the default here is `"off"`; set it before diff-lsp starts to change it.
 
 ```elisp
@@ -62,4 +68,13 @@ Simply add this to your `dotspacemacs-additional-packages` list
                      :files ("*.el")
                      )
           )
+```
+
+## Tests
+
+They need `lsp-mode` and its dependencies on the load path, and no `diff-lsp` binary:
+
+```sh
+emacs -Q --batch --eval '(let ((default-directory "~/.emacs.d/elpa/")) (normal-top-level-add-subdirs-to-load-path))' \
+  -l test/diff-lsp-tests.el -f ert-run-tests-batch-and-exit
 ```
