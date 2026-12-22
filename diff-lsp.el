@@ -4,7 +4,7 @@
 
 ;; Author: Chris Hipple (github.com/C-Hipple)
 ;; Keywords: lisp
-;; Version: 0.0.19
+;; Version: 0.0.20
 
 ;; This program is free software; you can redistribute it and/or modify
 ;; it under the terms of the GNU General Public License as published by
@@ -26,6 +26,19 @@
 ;; to all of the hunks in diffs.
 
 ;;; Code:
+
+(require 'cl-lib)
+(require 'seq)
+
+;; lsp-mode is loaded by the user's config, not by this package.
+(defvar lsp--buffer-workspaces)
+(declare-function lsp-session "lsp-mode")
+(declare-function lsp-session-folder->servers "lsp-mode")
+(declare-function lsp--workspace-client "lsp-mode")
+(declare-function lsp--workspace-buffers "lsp-mode")
+(declare-function lsp--workspace-shutdown-action "lsp-mode")
+(declare-function lsp--client-server-id "lsp-mode")
+(declare-function lsp-workspace-shutdown "lsp-mode")
 
 (defvar diff-lsp-tempfile-dir "/tmp/"
   "defines where the tempfiles for diff-lsp are stored.")
@@ -248,7 +261,9 @@ Enable diff-lsp-debug-line-offset for more detailed logging."
   "patch function which sets up diff lsp before starting the lsp"
   (when (diff-lsp--valid-buffer)
     (diff-lsp--buffer-to-temp-file (diff-lsp--tempfile-name)))
-  (apply orig-fn args))
+  (prog1 (apply orig-fn args)
+    (when (diff-lsp--valid-buffer)
+      (diff-lsp--leave-other-workspaces))))
 
 
 (defun diff-lsp--lsp-f-same? (orig-fn &rest args)
@@ -259,14 +274,73 @@ Enable diff-lsp-debug-line-offset for more detailed logging."
 
 
 
-;; (defun diff-lsp--patch-calculate-root (&optional x y)
-;;   (projectile-project-root))
+(defun diff-lsp--worktree ()
+  "The existing directory this buffer's \"Worktree:\" header names, or nil.
+The first such line is the header: the PR's description comes after it."
+  (save-excursion
+    (save-restriction
+      (widen)
+      (goto-char (point-min))
+      (let ((case-fold-search nil))
+        (when (re-search-forward "^Worktree:[ \t]+\\(.*\\)$" nil t)
+          (let ((path (string-trim (match-string-no-properties 1))))
+            (unless (or (string-empty-p path) (file-remote-p path))
+              (let ((dir (expand-file-name path (projectile-project-root))))
+                (and (file-directory-p dir) dir)))))))))
 
 (defun diff-lsp--calculate-root (orig-fn &rest args)
+  "Root a diff buffer's server at its PR's worktree, else at the project.
+lsp-mode shares one server between the buffers with the same root, and
+diff-lsp picks the checkout it answers from once, as it starts.  Rooted at
+the project, every PR of a repo would be answered from the worktree of the
+first one opened."
   (if (diff-lsp--valid-buffer)
-      ;; (apply #'diff-lsp--patch-calculate-root args)
-      (projectile-project-root)
+      (or (diff-lsp--worktree) (projectile-project-root))
     (apply orig-fn args)))
+
+
+(defvar diff-lsp-keep-workspace-alive nil
+  "Non-nil keeps a diff-lsp server running once its last diff buffer closes.
+Each PR with a worktree has a server of its own, with its own language
+servers behind it, so by default they are stopped, whatever
+`lsp-keep-workspace-alive' says.")
+
+(defun diff-lsp--workspaces ()
+  "Every diff-lsp workspace of the lsp session."
+  (let ((workspaces nil))
+    (maphash (lambda (_folder servers)
+               (dolist (workspace servers)
+                 (when (eq (lsp--client-server-id (lsp--workspace-client workspace))
+                           'diff-lsp)
+                   (cl-pushnew workspace workspaces :test #'eq))))
+             (lsp-session-folder->servers (lsp-session)))
+    workspaces))
+
+(defun diff-lsp--forget-buffer (workspace)
+  "Take the current buffer off WORKSPACE's buffers."
+  ;; Not `setf' on the accessor: that needs lsp-mode loaded to compile.
+  (aset workspace (cl-struct-slot-offset 'lsp--workspace 'buffers)
+        (remq (current-buffer) (lsp--workspace-buffers workspace))))
+
+(defun diff-lsp--shutdown-unused-workspaces ()
+  "Stop the diff-lsp servers no live buffer uses.
+Does nothing when `diff-lsp-keep-workspace-alive' is non-nil."
+  (unless diff-lsp-keep-workspace-alive
+    (dolist (workspace (diff-lsp--workspaces))
+      ;; One already asked to stop stays listed until its process exits.
+      (unless (or (lsp--workspace-shutdown-action workspace)
+                  (seq-some #'buffer-live-p (lsp--workspace-buffers workspace)))
+        (lsp-workspace-shutdown workspace)))))
+
+(defun diff-lsp--leave-other-workspaces ()
+  "Leave the diff-lsp workspaces this buffer has moved on from.
+A review drawn again once its worktree exists connects to that worktree's
+server, while the project's still lists the buffer."
+  (when (bound-and-true-p lsp--buffer-workspaces)
+    (dolist (workspace (diff-lsp--workspaces))
+      (unless (memq workspace lsp--buffer-workspaces)
+        (diff-lsp--forget-buffer workspace)))
+    (diff-lsp--shutdown-unused-workspaces)))
 
 
 (defun diff-lsp--client-priority (orig-fn &rest args)
@@ -332,13 +406,17 @@ Matches entries whose filename (basename) begins with \"diff_lsp_\"."
                       recentf-list))))
 
 (defun diff-lsp--text-document-did-close (orig-fn &rest args)
+  "Close the diff buffer's document, stopping its server if it was the last.
+The first of ARGS non-nil keeps the server, as for ORIG-FN."
   (if (diff-lsp--valid-buffer)
       (progn
-        ;; (message (mapconcat #'prin1-to-string args))
-        (message "Skipping textDocument/didClose for diff-lsp tempfile.")
         (diff-lsp--clean-recentf-list)
-        (lsp-notify "textDocument/didClose"
-                    `(:textDocument ,(lsp--text-document-identifier))))
+        (with-demoted-errors "Error sending didClose for diff-lsp: %S"
+          (lsp-notify "textDocument/didClose"
+                      `(:textDocument ,(lsp--text-document-identifier))))
+        (mapc #'diff-lsp--forget-buffer (diff-lsp--workspaces))
+        (unless (car args)
+          (diff-lsp--shutdown-unused-workspaces)))
     (apply orig-fn args)))
 
 
